@@ -446,3 +446,43 @@ func TestCreditsSummary_TableAndCSV(t *testing.T) {
 		t.Errorf("unknown period csv got %q want %q", got, want)
 	}
 }
+
+// The table layout is pinned byte for byte: it is what tablewriter v0.0.5
+// printed, kept through the move to the v1 API.
+func TestPrintTable_Layout(t *testing.T) {
+	computed := int64(1791244932)
+	cases := []struct {
+		name string
+		data interface{}
+		want string
+	}{
+		{"assets", []api.Asset{
+			{ID: "BTC", Symbol: "BTC", Name: "Bitcoin", AssetType: "BLOCKCHAIN", Categories: []string{"on-chain", "x"}},
+			{ID: "ETH", Symbol: "ETH", Name: "Ethereum with a long name", AssetType: "BLOCKCHAIN"},
+		}, "" +
+			"  ID  | SYMBOL |           NAME            |    TYPE    | CATEGORIES   \n" +
+			"------+--------+---------------------------+------------+--------------\n" +
+			"  BTC | BTC    | Bitcoin                   | BLOCKCHAIN | on-chain, x  \n" +
+			"  ETH | ETH    | Ethereum with a long name | BLOCKCHAIN |              \n"},
+		{"points", []api.DataPoint{{T: 1791158400, V: 664280.123, ComputedAt: &computed}, {T: 1791244800, V: 0.000001}}, "" +
+			"         TIME         |   VALUE    |     COMPUTED AT      \n" +
+			"----------------------+------------+----------------------\n" +
+			"  2026-10-05 00:00:00 | 664280.123 | 2026-10-06 00:02:12  \n" +
+			"  2026-10-06 00:00:00 |   0.000001 |                      \n"},
+		{"maps", []map[string]interface{}{{"id": "BTC", "some_key": 1.5}, {"id": "ETH", "some_key": -2.0}}, "" +
+			"  ID  | SOME KEY  \n" +
+			"------+-----------\n" +
+			"  BTC |      1.5  \n" +
+			"  ETH |       -2  \n"},
+		{"no metrics", []string{}, "  METRIC  \n----------\n"},
+	}
+	for _, c := range cases {
+		var buf bytes.Buffer
+		if err := PrintTable(&buf, c.data, ""); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if got := buf.String(); got != c.want {
+			t.Errorf("%s:\ngot\n%q\nwant\n%q", c.name, got, c.want)
+		}
+	}
+}
