@@ -1,6 +1,7 @@
 package output
 
 import (
+	"bytes"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/glassnode/glassnode-cli/internal/api"
 	"github.com/olekukonko/tablewriter"
+	"github.com/olekukonko/tablewriter/renderer"
+	"github.com/olekukonko/tablewriter/tw"
 )
 
 // Options configures output formatting.
@@ -190,35 +193,34 @@ func PrintCSV(w io.Writer, data interface{}, timestampFormat string) error {
 }
 
 func PrintTable(w io.Writer, data interface{}, timestampFormat string) error {
-	table := tablewriter.NewWriter(w)
-	table.SetAutoWrapText(false)
-	table.SetBorder(false)
+	var header []string
+	var rows [][]string
 
 	switch v := data.(type) {
 	case []string:
-		table.SetHeader([]string{"Metric"})
+		header = []string{"Metric"}
 		for _, s := range v {
-			table.Append([]string{s})
+			rows = append(rows, []string{s})
 		}
 	case api.CreditsSummary:
 		return printCreditsTable(w, v)
 	case []api.Asset:
-		table.SetHeader([]string{"ID", "Symbol", "Name", "Type", "Categories"})
+		header = []string{"ID", "Symbol", "Name", "Type", "Categories"}
 		for _, a := range v {
-			table.Append([]string{a.ID, a.Symbol, a.Name, a.AssetType, strings.Join(a.Categories, ", ")})
+			rows = append(rows, []string{a.ID, a.Symbol, a.Name, a.AssetType, strings.Join(a.Categories, ", ")})
 		}
 	case []map[string]interface{}:
 		if len(v) == 0 {
 			return nil
 		}
 		keys := sortedKeys(v[0])
-		table.SetHeader(upperAll(keys))
+		header = upperAll(keys)
 		for _, m := range v {
 			row := make([]string, len(keys))
 			for i, k := range keys {
 				row[i] = valueStr(m[k])
 			}
-			table.Append(row)
+			rows = append(rows, row)
 		}
 	case *api.MetricMetadata:
 		return printMetricMetadataTable(w, v)
@@ -229,11 +231,10 @@ func PrintTable(w io.Writer, data interface{}, timestampFormat string) error {
 		computed := hasComputedAt(v)
 		if v[0].O != nil {
 			keys := sortedKeys(v[0].O)
-			header := append([]string{"TIME"}, upperAll(keys)...)
+			header = append([]string{"TIME"}, upperAll(keys)...)
 			if computed {
 				header = append(header, "COMPUTED AT")
 			}
-			table.SetHeader(header)
 			for _, dp := range v {
 				row := []string{formatTimestamp(dp.T, timestampFormat)}
 				for _, k := range keys {
@@ -242,20 +243,19 @@ func PrintTable(w io.Writer, data interface{}, timestampFormat string) error {
 				if computed {
 					row = append(row, computedAtStr(dp, timestampFormat))
 				}
-				table.Append(row)
+				rows = append(rows, row)
 			}
 		} else {
-			header := []string{"TIME", "VALUE"}
+			header = []string{"TIME", "VALUE"}
 			if computed {
 				header = append(header, "COMPUTED AT")
 			}
-			table.SetHeader(header)
 			for _, dp := range v {
 				row := []string{formatTimestamp(dp.T, timestampFormat), valueStr(dp.V)}
 				if computed {
 					row = append(row, computedAtStr(dp, timestampFormat))
 				}
-				table.Append(row)
+				rows = append(rows, row)
 			}
 		}
 	case *api.BulkResponse:
@@ -266,23 +266,102 @@ func PrintTable(w io.Writer, data interface{}, timestampFormat string) error {
 		if len(v.Data[0].Bulk) > 0 {
 			keys = sortedKeys(v.Data[0].Bulk[0])
 		}
-		header := append([]string{"TIME"}, upperAll(keys)...)
-		table.SetHeader(header)
+		header = append([]string{"TIME"}, upperAll(keys)...)
 		for _, dp := range v.Data {
 			for _, entry := range dp.Bulk {
 				row := []string{formatTimestamp(dp.T, timestampFormat)}
 				for _, k := range keys {
 					row = append(row, valueStr(entry[k]))
 				}
-				table.Append(row)
+				rows = append(rows, row)
 			}
 		}
 	default:
 		return PrintJSON(w, data)
 	}
 
-	table.Render()
-	return nil
+	return renderTable(w, header, rows)
+}
+
+// renderTable draws a borderless table: centred, upper-cased headers, a
+// dashed header rule, no wrapping, and numeric columns right-aligned: the
+// layout the CLI printed with tablewriter v0.0.5.
+func renderTable(w io.Writer, header []string, rows [][]string) error {
+	var buf bytes.Buffer
+	table := tablewriter.NewTable(&buf,
+		tablewriter.WithRenderer(renderer.NewBlueprint(tw.Rendition{
+			Borders: tw.BorderNone,
+			Symbols: tw.NewSymbols(tw.StyleASCII),
+			Settings: tw.Settings{
+				Lines:      tw.Lines{ShowHeaderLine: tw.On},
+				Separators: tw.Separators{BetweenColumns: tw.On},
+			},
+		})),
+		tablewriter.WithHeaderAutoFormat(tw.On),
+		tablewriter.WithHeaderAlignment(tw.AlignCenter),
+		tablewriter.WithHeaderAutoWrap(tw.WrapNone),
+		tablewriter.WithRowAutoWrap(tw.WrapNone),
+		tablewriter.WithRowAlignmentConfig(tw.CellAlignment{Global: tw.AlignLeft, PerColumn: columnAlignment(len(header), rows)}),
+	)
+	table.Header(header)
+	if err := table.Bulk(rows); err != nil {
+		return err
+	}
+	if err := table.Render(); err != nil {
+		return err
+	}
+	_, err := io.WriteString(w, addMargin(buf.String()))
+	return err
+}
+
+// addMargin restores the one-column margin v0.0.5 drew in place of the
+// disabled outer borders: a space around each line, a dash around the header
+// rule. v1 omits the rule when there are no rows; v0.0.5 always drew it.
+func addMargin(s string) string {
+	lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	if len(lines) == 1 && lines[0] != "" {
+		rule := []rune(lines[0])
+		for i, r := range rule {
+			if r == '|' {
+				rule[i] = '+'
+			} else {
+				rule[i] = '-'
+			}
+		}
+		lines = append(lines, string(rule))
+	}
+	var b strings.Builder
+	for i, l := range lines {
+		edge := " "
+		if i == 1 {
+			edge = "-"
+		}
+		b.WriteString(edge + l + edge + "\n")
+	}
+	return b.String()
+}
+
+// columnAlignment right-aligns columns whose non-empty cells are all numbers.
+func columnAlignment(n int, rows [][]string) []tw.Align {
+	align := make([]tw.Align, n)
+	for c := range n {
+		numeric, seen := true, false
+		for _, r := range rows {
+			if c >= len(r) || r[c] == "" {
+				continue
+			}
+			seen = true
+			if _, err := strconv.ParseFloat(r[c], 64); err != nil {
+				numeric = false
+				break
+			}
+		}
+		align[c] = tw.AlignLeft
+		if numeric && seen {
+			align[c] = tw.AlignRight
+		}
+	}
+	return align
 }
 
 // printCreditsTable lays the allowance out as labelled lines, like the metric
